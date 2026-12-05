@@ -1,0 +1,1 @@
+"""Photo Jerny desktop editor."""
