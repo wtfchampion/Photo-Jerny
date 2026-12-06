@@ -16,10 +16,18 @@ ICONS = {
     "text": '<path d="M4 7V4h16v3M12 4v16m-4 0h8"/>',
     "rectangle": '<rect x="4" y="5" width="16" height="14" rx="2"/>',
     "ellipse": '<ellipse cx="12" cy="12" rx="8" ry="7"/>',
+    "triangle": '<path d="m12 4 9 16H3z"/>',
+    "diamond": '<path d="m12 3 9 9-9 9-9-9z"/>',
+    "object": '<path stroke-dasharray="2 2" d="M3 3h18v18H3z"/><circle cx="12" cy="9" r="2"/><path d="M8 17v-1a4 3 0 0 1 8 0v1"/>',
+    "cutout": '<path d="M3 4h18v16H3zM9 11a3 3 0 1 0 6 0 3 3 0 1 0-6 0zm-2 8c0-5 10-5 10 0"/>',
+    "soft": '<circle cx="12" cy="12" r="8" stroke-dasharray="1 3"/><circle cx="12" cy="12" r="4"/>',
+    "chisel": '<path d="m4 15 12-11 4 4L8 19zm0 0-1 5 5-1"/>',
+    "stamp": '<path d="M4 20h16v-4H4zm4-4 2-5a4 4 0 1 1 4 0l2 5"/>',
     "open": '<path d="M3 18V5h6l3 3h8l-2 10zM3 18l3-7h15l-3 7"/>',
     "save": '<path d="M4 4h13l3 3v13H4zm3 0v6h10V4M8 20v-6h8v6"/>',
     "undo": '<path d="m8 5-5 5 5 5m-5-5h11a6 6 0 0 1 6 6v3"/>',
     "redo": '<path d="m16 5 5 5-5 5m5-5H10a6 6 0 0 0-6 6v3"/>',
+    "import": '<path d="M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5"/>',
     "export": '<path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/>',
     "plus": '<path d="M12 5v14M5 12h14"/>',
     "minus": '<path d="M5 12h14"/>',
@@ -90,6 +98,10 @@ QLabel#muted { color: #abb0c6; font-size: 11px; }
 QLabel#panelTitle { font-size: 15px; font-weight: 700; }
 QLabel#docTitle { font-weight: 700; }
 QLabel#chip { color: #ccc6ff; background: #383450; padding: 4px 8px; border-radius: 5px; }
+QFrame#cutoutProgress { background: #242634; border: 1px solid #625b82; border-radius: 10px; }
+QFrame#cutoutProgress QLabel { color: #f1edff; font-weight: 700; }
+QProgressBar#cutoutBar { background: #38344d; border: none; border-radius: 3px; }
+QProgressBar#cutoutBar::chunk { background: #b0a5ff; border-radius: 3px; }
 QLabel#logo { background: #7463ed; border-radius: 9px; }
 QPushButton, QToolButton { background: #2e3040; border: 1px solid #43465b; border-radius: 6px; padding: 6px 10px; }
 QToolButton#tool { background: transparent; border: 1px solid transparent; padding: 4px; }
@@ -140,4 +152,3 @@ def apply_theme(app) -> None:
         palette.setColor(QPalette.ColorGroup.Disabled, role, QColor("#777b92"))
     app.setPalette(palette)
     app.setStyleSheet(STYLE.replace("__ASSETS__", (Path(__file__).parent / "assets").resolve().as_posix()))
-    app.setWindowIcon(icon("brand", 24, "#b0a5ff"))

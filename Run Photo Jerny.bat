@@ -11,7 +11,7 @@ if not exist "%VPY%" (
     )
     if errorlevel 1 goto :failed
 )
-"%VPY%" -c "import PyQt6.QtWidgets, PIL" >nul 2>&1
+"%VPY%" -c "import PyQt6.QtWidgets, PIL, cv2" >nul 2>&1
 if errorlevel 1 (
     "%VPY%" -m pip install -r requirements.txt
     if errorlevel 1 goto :failed

@@ -2,31 +2,41 @@ from __future__ import annotations
 
 import hashlib
 import shutil
+import uuid
 from pathlib import Path
 
-from PyQt6.QtCore import QSettings, QSignalBlocker, QSize, Qt, QUrl
-from PyQt6.QtGui import QAction, QDesktopServices, QFont, QFontDatabase, QImageWriter, QKeySequence
+from PyQt6.QtCore import QSettings, QSignalBlocker, Qt, QUrl
+from PyQt6.QtGui import QAction, QDesktopServices, QFont, QFontDatabase, QKeySequence
 from PyQt6.QtWidgets import (
     QApplication, QButtonGroup, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
-    QFormLayout, QFrame, QHBoxLayout, QInputDialog, QListWidgetItem, QMainWindow,
-    QMessageBox, QPlainTextEdit, QSizePolicy, QSplitter, QVBoxLayout, QWidget,
+    QFrame, QHBoxLayout, QInputDialog, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
+    QPlainTextEdit, QProgressBar, QSizePolicy, QSplitter, QVBoxLayout, QWidget,
 )
 
+from . import __version__
+from .branding import app_icons
+from .brushes import BRUSHES, load_tip
 from .canvas import Canvas
 from .controls import ScrubSpin
 from .demo import demo_scene
+from .dialogs import CanvasSizeOptions, ExportOptions
 from .engine import (
-    MAX_LAYERS, MAX_SIDE, SHADOW_FIELDS, SHADOW_PRESETS, History, Layer, Renderer, Scene,
-    check_size, color, data_root, export_image, load_image, load_project, save_project,
+    MAX_LAYERS, RASTER, SHADOW_FIELDS, SHADOW_PRESETS, SHAPES, History, Layer, Renderer, Scene,
+    check_size, color, data_root, load_image, load_project, save_project,
 )
+from .exporting import FORMATS, export_image
 from .panels import DATA, Inspector, LayerList, button, label, pick_color, tool_button
+from .selection import CutoutJob
 from .theme import icon
+from .windows import already_registered, packaged_windows, request_elevation
 
 
 TOOLS = {
     "move": ("Move / transform", "V", "Drag a layer or resize from a corner.  ·  Space: pan"),
-    "brush": ("Brush", "B", "Paint on a separate layer."),
-    "eraser": ("Eraser", "E", "Erase from the selected paint layer."),
+    "brush": ("Brush", "B", "Paint on a separate layer. · Right-click or hold for brush tips."),
+    "eraser": ("Eraser", "E", "Drag to erase pixels from the selected image or paint layer."),
+    "shape": ("Shape", "U", "Drag to draw a shape. · Right-click or hold for more shapes."),
+    "object": ("Object select", "W", "Drag a box around the subject or click Remove BG for automatic separation."),
     "crop": ("Crop", "C", "Drag the area to keep, then Apply crop."),
     "hand": ("Hand", "H", "Drag to pan.  ·  Scroll to zoom."),
 }
@@ -38,8 +48,12 @@ class Editor(QMainWindow):
         self.root = Path(root) if root is not None else data_root()
         self.projects = self.root / "Projects"
         self.fonts = self.root / "Fonts"
-        self.projects.mkdir(parents=True, exist_ok=True)
-        self.fonts.mkdir(parents=True, exist_ok=True)
+        self.brushes = self.root / "Brushes"
+        for folder in (self.projects, self.fonts, self.brushes):
+            folder.mkdir(parents=True, exist_ok=True)
+        window_icon, self.header_icon, self.custom_logo = app_icons()
+        self.setWindowIcon(window_icon)
+        QApplication.instance().setWindowIcon(window_icon)
         self.settings = QSettings(str(self.root / "settings.ini"), QSettings.Format.IniFormat)
         self.system_families = QFontDatabase.families()
         self.registered: dict[Path, list[str]] = {}
@@ -52,6 +66,9 @@ class Editor(QMainWindow):
         self.document_name = "Untitled"
         self.actions: dict[str, QAction] = {}
         self.scrub = None
+        self.job: CutoutJob | None = None
+        self.selection_key = None
+        self.selection_image = None
         self.setAcceptDrops(True)
         self.setMinimumSize(1050, 650)
         self.resize(1360, 880)
@@ -104,13 +121,15 @@ class Editor(QMainWindow):
         im = self.menuBar().addMenu("&Image")
         self.act(im, "canvas_size", "Canvas size…", self.canvas_size, glyph="fit")
         self.act(im, "crop", "Crop tool", lambda: self.switch_tool("crop"), glyph="crop")
+        self.act(im, "remove_bg", "Remove background (offline)", self.remove_background, glyph="cutout")
 
         lay = self.menuBar().addMenu("&Layer")
         self.act(lay, "image_layer", "Place images…", self.import_images, glyph="image")
         self.act(lay, "paint_layer", "New paint layer", self.new_paint, glyph="paint")
         self.act(lay, "text", "New text layer…", self.new_text, "T", "text")
-        self.act(lay, "rectangle", "New rectangle", lambda: self.new_shape("rectangle"), glyph="rectangle")
-        self.act(lay, "ellipse", "New ellipse", lambda: self.new_shape("ellipse"), glyph="ellipse")
+        shape_menu = lay.addMenu("New shape (centered)")
+        for kind, title in SHAPES.items():
+            self.act(shape_menu, kind, title, lambda k=kind: self.new_shape(k), glyph=kind)
         lay.addSeparator()
         self.act(lay, "duplicate", "Duplicate layer", self.duplicate, "Ctrl+J", "copy")
         self.act(lay, "rename", "Rename layer…", self.rename, "F2", "edit")
@@ -132,6 +151,8 @@ class Editor(QMainWindow):
         help_menu = self.menuBar().addMenu("&Help")
         self.act(help_menu, "demo", "Open layered demo", self.open_demo, glyph="image")
         self.act(help_menu, "about", "About Photo Jerny", self.about, glyph="info")
+        if packaged_windows():
+            self.act(help_menu, "register", "Register .pjerny files in Windows…", self.register_project_files)
         for key, (title, shortcut, _) in TOOLS.items():
             self.act(None, f"tool_{key}", title, lambda t=key: self.switch_tool(t), shortcut)
         self.act(None, "cancel", "Cancel tool gesture", lambda: self.canvas.cancel(), "Esc")
@@ -154,7 +175,8 @@ class Editor(QMainWindow):
         logo = label("", "logo")
         logo.setFixedSize(36, 36)
         logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        logo.setPixmap(icon("brand", 23, "#ffffff").pixmap(23, 23))
+        size = 34 if self.custom_logo else 30
+        logo.setPixmap(self.header_icon.pixmap(size, size))
         h.addWidget(logo)
         brand = QVBoxLayout()
         brand.setSpacing(0)
@@ -184,15 +206,17 @@ class Editor(QMainWindow):
         self.tool_group = QButtonGroup(self)
         self.tool_group.setExclusive(True)
         self.tool_buttons = {}
-        for key, (title, shortcut, _) in TOOLS.items():
-            b = tool_button(key, f"{title} ({shortcut})", lambda t=key: self.switch_tool(t), 40)
+        for key, (title, shortcut, tip) in TOOLS.items():
+            glyph = "rectangle" if key == "shape" else key
+            menu_fn = {"brush": self.brush_menu, "shape": self.shape_menu}.get(key)
+            b = tool_button(glyph, f"{title} ({shortcut})\n{tip}", lambda t=key: self.switch_tool(t), 40, menu=menu_fn)
             b.setCheckable(True)
             self.tool_group.addButton(b)
             self.tool_buttons[key] = b
             r.addWidget(b)
         r.addSpacing(12)
-        for key, glyph in (("import", "image"), ("text", "text"), ("rectangle", "rectangle"), ("ellipse", "ellipse")):
-            r.addWidget(tool_button(glyph, self.actions[key].text().replace("&", ""), self.actions[key].trigger, 40))
+        text_action = self.actions["text"]
+        r.addWidget(tool_button("text", text_action.text().replace("&", ""), text_action.trigger, 40))
         r.addStretch(1)
         workspace.addWidget(rail)
 
@@ -218,7 +242,6 @@ class Editor(QMainWindow):
         self.brush_spin.setRange(1, 256)
         self.brush_spin.setSuffix(" px")
         self.brush_spin.setValue(24)
-        self.brush_spin.valueChanged.connect(lambda value: setattr(self.canvas, "brush_size", value))
         ctx.addWidget(self.brush_spin)
         self.brush_swatch = button("Brush color", "brush", self.choose_brush)
         self.brush_swatch.setStyleSheet("border-left: 10px solid #a9a2ff;")
@@ -226,11 +249,20 @@ class Editor(QMainWindow):
         self.apply_crop_button = button("Apply crop", "check", self.apply_crop)
         self.apply_crop_button.setEnabled(False)
         ctx.addWidget(self.apply_crop_button)
+        self.remove_bg_button = button("Remove BG", "cutout", self.remove_background)
+        self.cutout_button = button("Copy subject", "copy", lambda: self.apply_selection(False))
+        self.keep_subject_button = button("Keep subject", "check", lambda: self.apply_selection(True))
+        self.cutout_button.setToolTip("Copy the selected subject to its own layer without hiding the original.")
+        self.keep_subject_button.setToolTip("Place the selected subject on its own layer and hide the original.")
+        for b in (self.remove_bg_button, self.cutout_button, self.keep_subject_button):
+            ctx.addWidget(b)
         self.snap_button = tool_button("snap", "Snap to canvas center and edges · Hold Alt while moving to bypass", self.actions["snap"].trigger)
         self.snap_button.setCheckable(True)
         ctx.addWidget(self.snap_button)
         mv.addWidget(context)
         self.canvas = Canvas(self.renderer)
+        self.brush_spin.valueChanged.connect(self.canvas.set_brush_size)
+        self.make_cutout_progress()
         self.actions["snap"].toggled.connect(self.set_snap)
         snap = self.settings.value("canvas/snap", False, type=bool)
         if snap:
@@ -240,6 +272,19 @@ class Editor(QMainWindow):
         self.canvas.refreshed.connect(self.sync)
         self.canvas.error.connect(self.notice)
         self.canvas.crop_ready.connect(self.apply_crop_button.setEnabled)
+        self.canvas.shape_drawn.connect(self.draw_shape_layer)
+        self.canvas.object_box.connect(self.start_selection)
+        self.canvas.selection_cleared.connect(self.clear_selection)
+        style = self.settings.value("brush/style", "solid", type=str)
+        if style in ("soft", "chisel"):
+            self.set_brush(style, activate=False)
+        elif style == "stamp":
+            name = self.settings.value("brush/tip", "", type=str)
+            if name and Path(name).name == name:
+                try:
+                    self.set_brush("stamp", self.brushes / name, activate=False)
+                except (OSError, ValueError, MemoryError):
+                    pass
         mv.addWidget(self.canvas, 1)
         footer, fv = self.bar("foot", (12, 5, 8, 5), 6)
         self.status = label("")
@@ -307,6 +352,30 @@ class Editor(QMainWindow):
         split.setStretchFactor(0, 1)
         self.setCentralWidget(root)
 
+    def make_cutout_progress(self):
+        overlay = QVBoxLayout(self.canvas)
+        overlay.setContentsMargins(16, 12, 16, 12)
+        overlay.addStretch(2)
+        self.cutout_progress = QFrame(self.canvas)
+        self.cutout_progress.setObjectName("cutoutProgress")
+        self.cutout_progress.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.cutout_progress.setMinimumWidth(245)
+        card = QVBoxLayout(self.cutout_progress)
+        card.setContentsMargins(18, 12, 18, 13)
+        card.setSpacing(8)
+        self.cutout_message = label("Removing background…")
+        self.cutout_message.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        card.addWidget(self.cutout_message)
+        self.cutout_bar = QProgressBar()
+        self.cutout_bar.setObjectName("cutoutBar")
+        self.cutout_bar.setRange(0, 0)
+        self.cutout_bar.setTextVisible(False)
+        self.cutout_bar.setFixedHeight(6)
+        card.addWidget(self.cutout_bar)
+        overlay.addWidget(self.cutout_progress, 0, Qt.AlignmentFlag.AlignHCenter)
+        overlay.addStretch(1)
+        self.cutout_progress.hide()
+
     def notice(self, text: str):
         self.status.setText(text)
         self.status.setToolTip(text)
@@ -321,6 +390,10 @@ class Editor(QMainWindow):
         else:
             self.canvas.update()
         current = self.scene.current()
+        if self.selection_key is not None and self.selection_key != self.selection_source():
+            self.clear_selection()
+        else:
+            self.update_selection_controls()
         layers = list(reversed(self.scene.layers))
         old = self.layers.verticalScrollBar().value()
         with QSignalBlocker(self.layers):
@@ -342,6 +415,11 @@ class Editor(QMainWindow):
             self.layers.setCurrentRow(row)
             self.layers.verticalScrollBar().setValue(old)
             self.layers.viewport().update()
+        can_erase = self.canvas.can_erase(current)
+        self.actions["tool_eraser"].setEnabled(can_erase)
+        self.tool_buttons["eraser"].setEnabled(can_erase)
+        if not can_erase and self.canvas.tool == "eraser":
+            self.switch_tool("move")
         if inspect:
             self.inspector.load(current)
         self.layer_count.setText(f"{len(layers)} {'LAYER' if len(layers) == 1 else 'LAYERS'}")
@@ -383,6 +461,8 @@ class Editor(QMainWindow):
         self.sync(scene_changed=True, fit=(self.scene.width, self.scene.height) != size)
 
     def switch_tool(self, name: str):
+        if name == "eraser" and not self.canvas.can_erase(self.scene.current()):
+            return
         self.canvas.set_tool(name)
         self.tool_status(name)
         self.canvas.setFocus()
@@ -390,11 +470,91 @@ class Editor(QMainWindow):
     def tool_status(self, name):
         title, _, tip = TOOLS[name]
         self.tool_buttons[name].setChecked(True)
-        self.tool_name.setText(title.upper())
+        self.apply_crop_button.setVisible(name == "crop")
         self.brush_spin.setVisible(name in ("brush", "eraser"))
         self.brush_swatch.setVisible(name == "brush")
-        self.apply_crop_button.setVisible(name == "crop")
+        self.remove_bg_button.setVisible(name == "object")
+        self.update_selection_controls()
+        if name == "shape":
+            title = SHAPES[self.canvas.shape_kind]
+        elif name == "brush":
+            title = BRUSHES[self.canvas.brush_style][0]
+        self.tool_name.setText(title.upper())
         self.notice(tip)
+
+    def shape_menu(self, point):
+        menu = QMenu(self)
+        for kind, title in SHAPES.items():
+            action = menu.addAction(icon(kind, 16), title)
+            action.setCheckable(True)
+            action.setChecked(kind == self.canvas.shape_kind)
+            action.triggered.connect(lambda checked=False, k=kind: self.set_shape(k))
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(point)
+
+    def set_shape(self, kind):
+        self.canvas.shape_kind = kind
+        self.tool_buttons["shape"].setIcon(icon(kind))
+        self.switch_tool("shape")
+
+    def brush_menu(self, point):
+        menu = QMenu(self)
+        for style, (title, glyph) in BRUSHES.items():
+            if style == "stamp":
+                continue
+            action = menu.addAction(icon(glyph, 16), title)
+            action.setCheckable(True)
+            action.setChecked(style == self.canvas.brush_style)
+            action.triggered.connect(lambda checked=False, s=style: self.set_brush(s))
+        tips = sorted(self.brushes.glob("*.png"), key=lambda p: p.name.partition("--")[-1].casefold())
+        if tips:
+            sub = menu.addMenu(icon("stamp", 16), "Custom stamps")
+            for path in tips:
+                action = sub.addAction(path.stem.partition("--")[-1])
+                action.setCheckable(True)
+                action.setChecked(self.canvas.brush_style == "stamp" and path.name == self.settings.value("brush/tip", ""))
+                action.triggered.connect(lambda checked=False, p=path: self.use_tip(p))
+        menu.addSeparator()
+        menu.addAction(icon("import", 16), "Import PNG brush tip…", self.import_tip)
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(point)
+
+    def set_brush(self, style, path=None, *, tip=None, activate=True):
+        if style == "stamp" and tip is None:
+            tip = load_tip(path)
+        self.canvas.brush_style, self.canvas.brush_tip = style, tip
+        self.tool_buttons["brush"].setIcon(icon(BRUSHES[style][1]))
+        self.settings.setValue("brush/style", style)
+        if path is not None:
+            self.settings.setValue("brush/tip", path.name)
+        if activate:
+            self.switch_tool("brush")
+
+    def use_tip(self, path):
+        try:
+            self.set_brush("stamp", path)
+        except (OSError, ValueError, MemoryError) as exc:
+            self.warn("Cannot load brush tip", exc)
+
+    def import_tip(self):
+        name, _ = QFileDialog.getOpenFileName(self, "Import PNG brush tip", str(self.root), "PNG brush tips (*.png)")
+        if not name:
+            return
+        path = Path(name)
+        try:
+            if path.stat().st_size > 32 * 1024**2:
+                raise ValueError("Choose a PNG brush tip under 32 MB.")
+            raw = path.read_bytes()
+            if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise ValueError("Choose a valid PNG brush tip.")
+            tip = load_tip(path)
+            dest = self.brushes / (hashlib.sha256(raw).hexdigest()[:16] + "--" + path.stem[:100] + ".png")
+            if not dest.exists():
+                dest.write_bytes(raw)
+            self.set_brush("stamp", dest, tip=tip)
+            self.notice(f"Using custom brush: {path.stem}")
+        except (OSError, ValueError, MemoryError) as exc:
+            self.warn("Cannot import brush tip", exc)
 
     def choose_brush(self):
         value = pick_color(self, "Brush color", self.canvas.brush_color.name(self.canvas.brush_color.NameFormat.HexArgb))
@@ -587,6 +747,96 @@ class Editor(QMainWindow):
             if new is not None:
                 self.edit_field("text", new)
 
+    def selection_source(self):
+        layer = self.scene.current()
+        if layer and layer.visible and not layer.locked and layer.kind in RASTER and layer.image is not None:
+            return id(self.scene), layer.uid, layer.image.cacheKey()
+        return None
+
+    def update_selection_controls(self):
+        selected = self.canvas.tool == "object" and self.selection_image is not None
+        for b in (self.cutout_button, self.keep_subject_button):
+            b.setVisible(selected)
+        can_remove = self.job is None and self.selection_source() is not None
+        self.remove_bg_button.setEnabled(can_remove)
+        self.actions["remove_bg"].setEnabled(can_remove)
+        self.cutout_progress.setVisible(self.job is not None)
+
+    def clear_selection(self):
+        self.selection_key = self.selection_image = None
+        self.canvas.set_selection_overlay(None)
+        self.update_selection_controls()
+
+    def remove_background(self):
+        if self.job is not None:
+            return
+        self.switch_tool("object")
+        self.start_selection(hide_source=True)
+
+    def start_selection(self, box=None, *, hide_source=False):
+        if self.job is not None:
+            self.notice("The previous selection is still processing. Try again in a moment.")
+            return
+        key = self.selection_source()
+        if key is None:
+            self.notice("Select an unlocked, visible image layer first.")
+            return
+        self.clear_selection()
+        self.selection_key = key
+        self.job = job = CutoutJob(self.scene.current().image, box, self)
+        self.auto_cutout = hide_source
+        job.result.connect(self.selection_ready)
+        job.failed.connect(self.selection_failed)
+        job.finished.connect(self.selection_finished)
+        self.cutout_message.setText("Removing background…" if hide_source else "Selecting subject…")
+        self.update_selection_controls()
+        self.notice("Separating foreground on this device…")
+        job.start()
+
+    def selection_ready(self, image):
+        if self.selection_key is None or self.selection_key != self.selection_source():
+            return
+        self.selection_image = image
+        self.canvas.set_selection_overlay(image)
+        self.update_selection_controls()
+        if self.auto_cutout:
+            self.apply_selection(True)
+        else:
+            self.notice("Subject selected · Copy subject or Keep subject. Esc clears the selection.")
+
+    def selection_failed(self, message):
+        if self.selection_key is not None:
+            self.clear_selection()
+            self.notice(message)
+            if self.auto_cutout:
+                self.warn("Cannot remove background", message)
+
+    def selection_finished(self):
+        job, self.job = self.job, None
+        job.deleteLater()
+        self.update_selection_controls()
+
+    def apply_selection(self, hide_source):
+        layer = self.scene.current()
+        if self.selection_image is None or self.selection_key != self.selection_source():
+            return
+        if len(self.scene.layers) >= MAX_LAYERS:
+            self.warn("Layer limit", f"A project can contain up to {MAX_LAYERS} layers.")
+            return
+        before = self.scene.copy()
+        subject = layer.clone()
+        subject.uid = uuid.uuid4().hex
+        subject.name = f"{layer.name[:240]} — subject"
+        subject.image = self.selection_image
+        subject.kind = "image"
+        self.scene.layers.insert(self.scene.layers.index(layer) + 1, subject)
+        self.scene.active = subject.uid
+        if hide_source:
+            layer.visible = False
+        self.commit(before)
+        self.switch_tool("move")
+        self.notice("Subject on a new layer. " + ("The original layer was hidden." if hide_source else "The original remains visible."))
+
     def new_shape(self, kind: str):
         w, h = max(1, self.scene.width // 3), max(1, self.scene.height // 4)
         layer = Layer(kind, kind.title(), width=w, height=h, radius=18)
@@ -597,10 +847,20 @@ class Editor(QMainWindow):
         except ValueError as exc:
             self.warn("Cannot create shape", exc)
 
+    def draw_shape_layer(self, kind, rect):
+        w, h = round(rect.width()), round(rect.height())
+        try:
+            check_size(w, h)
+            layer = Layer(kind, SHAPES[kind], x=rect.x(), y=rect.y(), width=w, height=h,
+                          radius=min(18, min(w, h) // 8) if kind == "rectangle" else 0)
+            if self.add([layer]):
+                self.inspector.tabs.setCurrentIndex(2)
+        except ValueError as exc:
+            self.warn("Cannot draw shape", exc)
+
     def duplicate(self):
         layer = self.scene.current()
         if layer:
-            import uuid
             copy = layer.clone()
             copy.uid = uuid.uuid4().hex
             copy.name = (copy.name[:250] + " copy")
@@ -639,31 +899,8 @@ class Editor(QMainWindow):
             self.commit(before)
 
     def size_dialog(self, title: str):
-        dialog = QDialog(self)
-        dialog.setWindowTitle(title)
-        form = QFormLayout(dialog)
-        w, h = ScrubSpin(), ScrubSpin()
-        for widget, value in ((w, self.scene.width), (h, self.scene.height)):
-            widget.setRange(1, MAX_SIDE)
-            widget.setValue(value)
-            widget.setSuffix(" px")
-        form.addRow("Width", w)
-        form.addRow("Height", h)
-        form.addRow(label("Limit: 32 megapixels"))
-        b = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        b.rejected.connect(dialog.reject)
-
-        def accept():
-            try:
-                check_size(w.value(), h.value())
-            except ValueError as exc:
-                self.warn("Invalid canvas size", exc)
-                return
-            dialog.accept()
-
-        b.accepted.connect(accept)
-        form.addRow(b)
-        return (w.value(), h.value()) if dialog.exec() == QDialog.DialogCode.Accepted else None
+        dialog = CanvasSizeOptions(self, title, self.scene.width, self.scene.height)
+        return dialog.values() if dialog.exec() == QDialog.DialogCode.Accepted else None
 
     def apply_crop(self):
         r = self.canvas.crop_rect
@@ -750,35 +987,30 @@ class Editor(QMainWindow):
         return path
 
     def export(self):
-        formats = [bytes(f).decode("ascii") for f in QImageWriter.supportedImageFormats()]
-        choices = {"PNG — transparency (*.png)": ("png", (".png",))}
-        if "jpeg" in formats:
-            choices["JPEG — white background (*.jpg *.jpeg)"] = ("jpeg", (".jpg", ".jpeg"))
-        if "webp" in formats:
-            choices["WebP — transparency (*.webp)"] = ("webp", (".webp",))
-        if "bmp" in formats:
-            choices["BMP — white background (*.bmp)"] = ("bmp", (".bmp",))
+        dialog = ExportOptions(self, self.settings.value("export/format", "PNG"))
+        result = dialog.exec()
+        fmt, quality = dialog.values()
+        dialog.deleteLater()
+        if result != QDialog.DialogCode.Accepted:
+            return
+        title, suffixes, _ = FORMATS[fmt]
+        self.settings.setValue("export/format", fmt)
         base = self.path.stem if self.path else self.document_name
-        name, choice = QFileDialog.getSaveFileName(self, "Export flattened image", str(self.projects / base), ";;".join(choices))
+        filters = f"{title} ({' '.join('*' + ext for ext in suffixes)})"
+        name, _ = QFileDialog.getSaveFileName(self, f"Export {title}", str(self.projects / (base + suffixes[0])), filters)
         if not name:
             return
-        fmt, suffixes = choices.get(choice, ("png", (".png",)))
         path = Path(name)
         if path.suffix.lower() not in suffixes:
             path = self.append_ext(path, suffixes[0])
             if path is None:
-                return
-        quality = 94
-        if fmt in ("jpeg", "webp"):
-            quality, ok = QInputDialog.getInt(self, "Export quality", "Quality (0–100)", 94, 0, 100)
-            if not ok:
                 return
         try:
             export_image(path, self.scene, self.renderer, fmt, quality)
         except Exception as exc:
             self.warn("Cannot export image", exc)
             return
-        self.notice(f"Exported {path.name} · {self.scene.width} × {self.scene.height} px")
+        self.notice(f"Exported {path.name} · {title}")
 
     def save_favorites(self, families):
         self.settings.setValue("fonts/favorites", families)
@@ -845,8 +1077,31 @@ class Editor(QMainWindow):
             self.inspector.tabs.setCurrentIndex(1)
             self.notice("Layered demo · Try the text shadow or rearrange the layers.")
 
+    def prompt_project_registration(self):
+        if (packaged_windows() and not already_registered()
+                and not self.settings.value("windows/association_prompted", False, type=bool)):
+            self.settings.setValue("windows/association_prompted", True)
+            self.settings.sync()
+            choice = QMessageBox.question(self, "Open .pjerny in Photo Jerny?",
+                "Register .pjerny project files so Windows can open them in Photo Jerny?\n\n"
+                "Windows will ask for administrator approval only for registration. "
+                "You can do this later from Help.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            if choice == QMessageBox.StandardButton.Yes:
+                self.register_project_files()
+
+    def register_project_files(self):
+        if already_registered():
+            QMessageBox.information(self, "Photo Jerny", "This copy is already registered. If another app is the default, "
+                "select Photo Jerny in Windows Settings → Apps → Default apps.")
+            return
+        try:
+            request_elevation(int(self.winId()))
+        except OSError as exc:
+            self.warn("Could not register .pjerny", exc)
+
     def about(self):
-        QMessageBox.about(self, "Photo Jerny", "<b>Photo Jerny</b><br>Layered photo editing with PyQt6.<br><br>Save as <b>.pjerny</b> to preserve layers. Use <b>Export</b> for shareable images.")
+        QMessageBox.about(self, "Photo Jerny", f"<b>Photo Jerny {__version__}</b><br>Layered photo editing with PyQt6.<br><br>Save as <b>.pjerny</b> to preserve layers. Use <b>Export</b> for shareable images.")
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls() and any(u.isLocalFile() for u in event.mimeData().urls()):
@@ -863,6 +1118,10 @@ class Editor(QMainWindow):
             self.place(paths)
 
     def closeEvent(self, event):
+        if self.job is not None:
+            self.notice("Please wait for offline selection to finish before closing.")
+            event.ignore()
+            return
         if self.ok_replace():
             self.settings.setValue("window/geometry", self.saveGeometry())
             event.accept()

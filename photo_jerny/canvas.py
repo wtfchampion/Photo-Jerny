@@ -6,7 +6,8 @@ from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QImage, QPainter, QPen, QPolygonF, QTransform
 from PyQt6.QtWidgets import QWidget
 
-from .engine import Layer, Renderer, Scene, blank
+from .brushes import dab_image
+from .engine import RASTER, Layer, Renderer, Scene, blank, draw_shape
 
 
 class Canvas(QWidget):
@@ -15,6 +16,9 @@ class Canvas(QWidget):
     refreshed = pyqtSignal()
     zoomed = pyqtSignal(float)
     crop_ready = pyqtSignal(bool)
+    shape_drawn = pyqtSignal(str, QRectF)
+    object_box = pyqtSignal(object)
+    selection_cleared = pyqtSignal()
     error = pyqtSignal(str)
 
     def __init__(self, renderer: Renderer, parent=None):
@@ -32,6 +36,15 @@ class Canvas(QWidget):
         self.snap_enabled = False
         self.guides: tuple[float | None, float | None] = (None, None)
         self.crop_rect = QRectF()
+        self.tool_rect = QRectF()
+        self.shape_kind = "rectangle"
+        self.selection_overlay: QImage | None = None
+        self.brush_style = "solid"
+        self.brush_tip: QImage | None = None
+        self.stroke_dab: QImage | None = None
+        self.stroke_layer: Layer | None = None
+        self.eraser_point: QPointF | None = None
+        self.dab_left = 0.0
         self.brush_size = 24
         self.brush_color = QColor("#a9a2ff")
         self.checker = QImage(24, 24, QImage.Format.Format_RGB32)
@@ -97,6 +110,15 @@ class Canvas(QWidget):
         self.update_cursor()
         self.update()
 
+    @staticmethod
+    def can_erase(layer: Layer | None) -> bool:
+        return bool(layer and layer.kind in RASTER and layer.visible and not layer.locked
+                    and layer.image is not None and not layer.image.isNull())
+
+    def set_brush_size(self, size: int) -> None:
+        self.brush_size = size
+        self.update()
+
     def update_cursor(self) -> None:
         key = "hand" if self.space else self.tool
         cursors = {"move": Qt.CursorShape.ArrowCursor, "hand": Qt.CursorShape.OpenHandCursor}
@@ -126,6 +148,18 @@ class Canvas(QWidget):
         self.guides = gx, gy
         return new + QPointF(dx, dy)
 
+    def set_selection_overlay(self, image: QImage | None):
+        if image is None:
+            self.selection_overlay = None
+        else:
+            thumb = image.scaled(1024, 1024, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation) if max(image.width(), image.height()) > 1024 else image
+            self.selection_overlay = QImage(thumb)
+            painter = QPainter(self.selection_overlay)
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+            painter.fillRect(self.selection_overlay.rect(), QColor(67, 236, 208, 105))
+            painter.end()
+        self.update()
+
     def paintEvent(self, event):
         view = self.view()
         doc = view.mapRect(self.bounds())
@@ -151,6 +185,21 @@ class Canvas(QWidget):
             p.setPen(QColor("#f3f2ff"))
             p.drawText(doc, Qt.AlignmentFlag.AlignCenter, "Drop an image here to start")
         layer = self.scene.current()
+        if self.tool == "object" and layer and self.selection_overlay is not None:
+            p.save()
+            p.setClipRect(doc)
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            p.setWorldTransform(self.renderer.transform(layer) * view)
+            p.drawImage(self.renderer.bounds(layer), self.selection_overlay)
+            p.restore()
+        if self.drag in ("shape", "object") and not self.tool_rect.isEmpty():
+            p.save()
+            p.setClipRect(doc)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setPen(QPen(QColor("#c1b6ff"), 1.2, Qt.PenStyle.DashLine))
+            p.setBrush(QColor(117, 96, 245, 58))
+            draw_shape(p, self.shape_kind if self.drag == "shape" else "rectangle", view.mapRect(self.tool_rect))
+            p.restore()
         if self.tool == "move" and layer and layer.visible:
             try:
                 quad = self.quad(layer)
@@ -187,6 +236,15 @@ class Canvas(QWidget):
                 p.fillRect(shade, QColor(0, 0, 0, 150))
             p.setPen(QPen(QColor("#ddd7ff"), 1, Qt.PenStyle.DashLine))
             p.drawRect(r)
+        if self.tool == "eraser" and not self.space and self.drag != "pan" and self.eraser_point is not None:
+            if doc.contains(self.eraser_point) and self.can_erase(layer):
+                radius = max(1., self.brush_size * self.scale / 2)
+                p.setClipRect(doc)
+                p.setRenderHint(QPainter.RenderHint.Antialiasing)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                for c, width in (("#1a1726", 3), ("#f7f3ff", 1)):
+                    p.setPen(QPen(QColor(c), width))
+                    p.drawEllipse(self.eraser_point, radius, radius)
         p.end()
 
     def hit(self, world: QPointF) -> Layer | None:
@@ -231,22 +289,48 @@ class Canvas(QWidget):
         pt = self.world(pos)
         layer = self.scene.current()
         try:
-            if self.tool == "crop":
+            if self.tool in ("shape", "object"):
+                if self.tool == "object":
+                    if not layer or layer.kind not in RASTER or not layer.visible or layer.locked:
+                        self.error.emit("Choose an unlocked, visible image layer first.")
+                        return
+                    self.selection_cleared.emit()
+                self.drag = self.tool
+                self.start_world = self.crop_point(pt)
+                self.tool_rect = QRectF()
+                self.update()
+            elif self.tool == "crop":
                 self.drag = "crop"
                 self.start_world = self.crop_point(pt)
                 self.crop_rect = QRectF()
                 self.crop_ready.emit(False)
                 self.update()
             elif self.tool in ("brush", "eraser") and self.bounds().contains(pt):
-                if self.tool == "eraser" and (not layer or layer.kind != "paint" or layer.locked or not layer.visible):
-                    self.error.emit("Select an unlocked, visible paint layer to erase.")
+                if self.tool == "eraser" and not self.can_erase(layer):
+                    self.error.emit("Select an unlocked, visible image or paint layer to erase.")
+                    return
+                if self.tool == "brush" and self.brush_style == "stamp" and self.brush_tip is None:
+                    self.error.emit("Right-click or hold Brush and import a PNG brush tip first.")
                     return
                 self.before = self.scene.copy()
-                if layer is None or layer.kind != "paint" or layer.locked or not layer.visible:
+                erasing = self.tool == "eraser"
+                if erasing:
+                    self.eraser_point = pos
+                    if layer.image.format() != QImage.Format.Format_ARGB32_Premultiplied:
+                        image = layer.image.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+                        if image.isNull():
+                            raise ValueError("Not enough memory to erase pixels from this layer.")
+                        layer.image = image
+                elif not layer or layer.kind != "paint" or layer.locked or not layer.visible:
                     layer = Layer("paint", "Paint strokes", image=blank(self.scene.width, self.scene.height))
                     self.scene.add(layer)
                 self.drag = "stroke"
-                self.changed = True
+                self.stroke_layer = layer
+                self.changed = not erasing
+                self.stroke_dab = None
+                self.dab_left = 0
+                if self.tool == "brush" and self.brush_style != "solid":
+                    self.stroke_dab = dab_image(self.brush_style, self.brush_size, self.brush_color, self.brush_tip)
                 self.last_world = pt
                 self.stroke(pt, pt)
                 self.update()
@@ -278,17 +362,55 @@ class Canvas(QWidget):
             self.error.emit(str(exc))
 
     def stroke(self, start: QPointF, end: QPointF) -> None:
-        layer = self.scene.current()
-        if not layer or layer.kind != "paint":
+        layer = self.stroke_layer
+        if layer is None or layer is not self.scene.current() or layer.locked or not layer.visible:
             return
-        t = self.renderer.transform(layer).inverted()[0]
+        transform = self.renderer.transform(layer)
+        t, invertible = transform.inverted()
+        if not invertible:
+            return
+        if self.tool == "eraser":
+            radius = self.brush_size / 2 + 1
+            stroke_bounds = QRectF(start, end).normalized().adjusted(-radius, -radius, radius, radius)
+            if not stroke_bounds.intersects(self.bounds().intersected(transform.mapRect(QRectF(layer.image.rect())))):
+                return
+            # Draw in canvas coordinates, mapped back to pixels so rotated/scaled photos erase under the cursor.
+            p = QPainter(layer.image)
+            if not p.isActive():
+                self.error.emit("Not enough memory to erase pixels from this layer.")
+                return
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setWorldTransform(t)
+            p.setClipRect(self.bounds())
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut)
+            p.setPen(QPen(QColor("white"), self.brush_size, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            if start == end:
+                p.drawPoint(start)
+            else:
+                p.drawLine(start, end)
+            p.end()
+            self.changed = True
+            return
         a, b = t.map(start), t.map(end)
         p = QPainter(layer.image)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        if self.tool == "eraser":
-            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut)
-        c = QColor("white") if self.tool == "eraser" else self.brush_color
-        p.setPen(QPen(c, self.brush_size, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        if self.stroke_dab is not None:
+            dab = self.stroke_dab
+            spacing = max(1., self.brush_size * {"stamp": .45, "soft": .17, "chisel": .16}[self.brush_style])
+            offset = QPointF(dab.width() / 2, dab.height() / 2)
+            delta = b - a
+            length = math.hypot(delta.x(), delta.y())
+            if length == 0 and self.dab_left == 0:
+                p.drawImage(a - offset, dab)
+                self.dab_left = spacing
+            elif length > 0:
+                while self.dab_left <= length:
+                    p.drawImage(a + delta * (self.dab_left / length) - offset, dab)
+                    self.dab_left += spacing
+                self.dab_left -= length
+            p.end()
+            return
+        p.setPen(QPen(self.brush_color, self.brush_size, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         if a == b:
             p.drawPoint(b)
         else:
@@ -296,16 +418,23 @@ class Canvas(QWidget):
         p.end()
 
     def mouseMoveEvent(self, event):
+        pos = event.position()
+        if self.tool == "eraser":
+            self.eraser_point = pos
+            self.update()
         if not self.drag:
             return
-        pos = event.position()
         pt = self.world(pos)
         layer = self.scene.current()
         if self.drag == "pan":
             self.fit_mode = False
             self.pan = self.old_pan + pos - self.start_screen
-        elif self.drag == "crop":
-            self.crop_rect = QRectF(self.start_world, self.crop_point(pt)).normalized()
+        elif self.drag in ("crop", "shape", "object"):
+            rect = QRectF(self.start_world, self.crop_point(pt)).normalized()
+            if self.drag == "crop":
+                self.crop_rect = rect
+            else:
+                self.tool_rect = rect
         elif self.drag == "stroke":
             self.stroke(self.last_world, pt)
             self.last_world = pt
@@ -329,28 +458,64 @@ class Canvas(QWidget):
         if not self.drag or event.button() not in (Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton):
             return
         mode = self.drag
+        if mode != "pan" and event.button() != Qt.MouseButton.LeftButton:
+            return
         self.drag = ""
         self.guides = (None, None)
-        if mode == "crop":
+        if mode == "stroke" and self.tool == "eraser":
+            self.eraser_point = event.position()
+            end = self.world(self.eraser_point)
+            if self.last_world != end:
+                self.stroke(self.last_world, end)
+        elif mode == "crop":
             self.crop_ready.emit(not self.crop_rect.isEmpty())
+        elif mode in ("shape", "object"):
+            rect = QRectF(self.start_world, self.crop_point(self.world(event.position()))).normalized()
+            self.tool_rect = QRectF()
+            if not rect.isEmpty():
+                if mode == "shape":
+                    self.shape_drawn.emit(self.shape_kind, rect)
+                else:
+                    layer = self.scene.current()
+                    if layer and layer.kind in RASTER:
+                        t = self.renderer.transform(layer).inverted()[0]
+                        local = t.mapRect(rect).intersected(self.renderer.bounds(layer)).toAlignedRect()
+                        if not local.isEmpty():
+                            self.object_box.emit((local.x(), local.y(), local.x() + local.width(), local.y() + local.height()))
+                        else:
+                            self.error.emit("Draw the selection box over the selected image.")
         if self.before is not None and self.changed:
             self.committed.emit(self.before)
         self.before = None
         self.changed = False
+        self.stroke_dab = None
+        self.stroke_layer = None
         self.update_cursor()
         self.update()
 
+    def leaveEvent(self, event):
+        self.eraser_point = None
+        if self.tool == "eraser":
+            self.update()
+        super().leaveEvent(event)
+
     def cancel(self) -> bool:
-        active = bool(self.drag or not self.crop_rect.isEmpty())
-        if self.before is not None:
-            self.scene.layers, self.scene.active = self.before.layers, self.before.active
-            self.refreshed.emit()
-        self.before = None
+        active = bool(self.drag or not self.crop_rect.isEmpty() or self.selection_overlay is not None)
+        before, self.before = self.before, None
+        if before is not None:
+            self.scene.layers, self.scene.active = before.layers, before.active
         self.changed = False
         self.drag = ""
+        self.stroke_dab = None
+        self.stroke_layer = None
+        self.eraser_point = None
         self.guides = (None, None)
         self.crop_rect = QRectF()
+        self.tool_rect = QRectF()
+        self.selection_cleared.emit()
         self.crop_ready.emit(False)
+        if before is not None:
+            self.refreshed.emit()
         self.update_cursor()
         self.update()
         return active

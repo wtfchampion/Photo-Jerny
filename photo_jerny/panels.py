@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from PyQt6.QtCore import QEvent, QRect, QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QPainter
+from PyQt6.QtCore import QEvent, QPoint, QRect, QSize, QTimer, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QPainter, QPolygon
 from PyQt6.QtWidgets import (
     QCheckBox, QColorDialog, QComboBox, QFormLayout,
     QHBoxLayout, QLabel, QListWidget, QPushButton, QScrollArea,
@@ -9,7 +9,8 @@ from PyQt6.QtWidgets import (
 )
 
 from .controls import FontPicker, ScrubDoubleSpin, ScrubSpin
-from .engine import INT_RULES, MODES, RASTER, SHADOW_PRESETS, SHADOW_STYLES, Layer, color
+from .effects import EFFECTS
+from .engine import INT_RULES, MODES, RASTER, SHADOW_PRESETS, SHADOW_STYLES, SHAPES, Layer, color
 from .theme import icon
 
 
@@ -30,8 +31,62 @@ def button(text: str, glyph: str, callback, primary: bool = False) -> QPushButto
     return b
 
 
-def tool_button(glyph: str, tooltip: str, callback, size: int = 32) -> QToolButton:
-    b = QToolButton()
+class MenuToolButton(QToolButton):
+    def __init__(self, open_menu):
+        super().__init__()
+        self.open_menu = open_menu
+        self.hold = QTimer(self)
+        self.hold.setSingleShot(True)
+        self.hold.setInterval(450)
+        self.hold.timeout.connect(self.open_on_hold)
+        self.held = False
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self.show_options)
+
+    def show_options(self, pos):
+        self.hold.stop()
+        self.open_menu(self.mapToGlobal(pos))
+
+    def open_on_hold(self):
+        if self.isDown():
+            self.held = True
+            self.setDown(False)
+            self.show_options(QPoint(self.width(), self.height() - 4))
+
+    def mousePressEvent(self, event):
+        super().mousePressEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.held = False
+            if self.isDown():
+                self.hold.start()
+
+    def mouseMoveEvent(self, event):
+        if not self.rect().contains(event.position().toPoint()):
+            self.hold.stop()
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.hold.stop()
+            if self.held:
+                self.held = False
+                event.accept()
+                return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        x, y = self.width() - 5, self.height() - 5
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#c8beff"))
+        painter.drawPolygon(QPolygon([QPoint(x - 7, y), QPoint(x, y - 7), QPoint(x, y)]))
+        painter.end()
+
+
+def tool_button(glyph: str, tooltip: str, callback, size: int = 32, *, menu=None) -> QToolButton:
+    b = MenuToolButton(menu) if menu is not None else QToolButton()
     b.setObjectName("tool")
     b.setIcon(icon(glyph))
     b.setIconSize(QSize(20, 20))
@@ -197,11 +252,19 @@ class Inspector(QWidget):
         self.corner_label = shape_form.labelForField(self.corner_radius)
 
         self.raster_box, raster_form = self.group(content)
+        self.combo(raster_form, "Image effect", "effect", EFFECTS)
+        self.effect_strength = self.number(raster_form, "Effect strength", "effect_strength", suffix="%")
+        self.effect_label = raster_form.labelForField(self.effect_strength)
+        self.fields["effect"].currentTextChanged.connect(self.show_effect_strength)
         self.number(raster_form, "Brightness", "brightness", suffix="%")
         self.number(raster_form, "Contrast", "contrast", suffix="%")
         self.number(raster_form, "Saturation", "saturation", suffix="%")
         raster_form.addRow(self.check("Grayscale", "grayscale"))
         self.load(None)
+
+    def show_effect_strength(self, effect):
+        self.effect_label.setVisible(effect != "None")
+        self.effect_strength.setVisible(effect != "None")
 
     def page(self, name: str) -> QFormLayout:
         scroll = QScrollArea()
@@ -287,8 +350,9 @@ class Inspector(QWidget):
                 return
             self.shadow_form.setVisible(layer.shadow)
             self.text_box.setVisible(layer.kind == "text")
-            self.shape_box.setVisible(layer.kind in ("rectangle", "ellipse"))
+            self.shape_box.setVisible(layer.kind in SHAPES)
             self.raster_box.setVisible(layer.kind in RASTER)
+            self.show_effect_strength(layer.effect)
             self.corner_radius.setVisible(layer.kind == "rectangle")
             self.corner_label.setVisible(layer.kind == "rectangle")
             for field, widget in self.fields.items():

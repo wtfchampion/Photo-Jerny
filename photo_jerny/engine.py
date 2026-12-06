@@ -12,17 +12,20 @@ from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageEnhance, ImageFilter, ImageOps
-from PyQt6.QtCore import QByteArray, QBuffer, QIODevice, QPointF, QRectF, QSaveFile, QStandardPaths, Qt
+from PyQt6.QtCore import QByteArray, QBuffer, QIODevice, QPointF, QRectF, QStandardPaths, Qt
 from PyQt6.QtGui import (
-    QColor, QFont, QFontMetricsF, QImage, QImageReader, QImageWriter,
-    QPainter, QPen, QTextLayout, QTextOption, QTransform,
+    QColor, QFont, QFontMetricsF, QImage, QImageReader,
+    QPainter, QPen, QPolygonF, QTextLayout, QTextOption, QTransform,
 )
+
+from .effects import EFFECTS, apply_effect
 
 MAX_SIDE = 8192
 MAX_PIXELS = 32_000_000
 MAX_LAYERS = 100
 MAX_ARCHIVE = 512 * 1024**2
-KINDS = ("image", "paint", "text", "rectangle", "ellipse")
+SHAPES = {"rectangle": "Rectangle", "ellipse": "Ellipse", "triangle": "Triangle", "diamond": "Diamond", "star": "Star"}
+KINDS = ("image", "paint", "text", *SHAPES)
 MODES = {label: getattr(QPainter.CompositionMode, "CompositionMode_" + mode) for label, mode in (
     ("Normal", "SourceOver"), ("Multiply", "Multiply"), ("Screen", "Screen"),
     ("Overlay", "Overlay"), ("Darken", "Darken"), ("Lighten", "Lighten"),
@@ -96,6 +99,8 @@ class Layer:
     contrast: int = 0
     saturation: int = 0
     grayscale: bool = False
+    effect: str = "None"
+    effect_strength: int = 100
     image: QImage | None = field(default=None, repr=False, compare=False)
 
     def clone(self) -> Layer:
@@ -272,18 +277,35 @@ def text_raster(layer: Layer, layout: TextLayout) -> QImage:
     return image
 
 
+def draw_shape(p: QPainter, kind: str, rect: QRectF, radius: float = 0) -> None:
+    if kind == "ellipse":
+        p.drawEllipse(rect)
+    elif kind == "rectangle":
+        p.drawRoundedRect(rect, radius, radius)
+    else:
+        if kind == "triangle":
+            points = ((.5, 0), (1, 1), (0, 1))
+        elif kind == "diamond":
+            points = ((.5, 0), (1, .5), (.5, 1), (0, .5))
+        else:
+            points = []
+            for i in range(10):
+                angle, r = i * math.pi / 5 - math.pi / 2, .5 if i % 2 == 0 else .21
+                points.append((.5 + r * math.cos(angle), .5 + r * math.sin(angle)))
+        p.drawPolygon(QPolygonF([QPointF(rect.x() + x * rect.width(), rect.y() + y * rect.height()) for x, y in points]))
+
+
 def shape_raster(layer: Layer) -> QImage:
     img = blank(layer.width, layer.height)
     p = QPainter(img)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     p.setBrush(color(layer.fill))
     stroke = min(layer.stroke_width, (min(layer.width, layer.height) - 1) / 2)
-    p.setPen(QPen(color(layer.stroke), stroke) if stroke > 0 else QPen(Qt.PenStyle.NoPen))
+    pen = QPen(color(layer.stroke), stroke) if stroke > 0 else QPen(Qt.PenStyle.NoPen)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
     rect = QRectF(stroke / 2, stroke / 2, layer.width - stroke, layer.height - stroke)
-    if layer.kind == "ellipse":
-        p.drawEllipse(rect)
-    else:
-        p.drawRoundedRect(rect, layer.radius, layer.radius)
+    draw_shape(p, layer.kind, rect, layer.radius)
     p.end()
     return img
 
@@ -320,7 +342,8 @@ class Renderer:
     def raster(self, layer: Layer) -> QImage:
         if layer.kind in RASTER:
             img = layer.image
-            key = (layer.kind, img.cacheKey(), layer.brightness, layer.contrast, layer.saturation, layer.grayscale)
+            effect = (layer.effect, layer.effect_strength) if layer.effect != "None" and layer.effect_strength else None
+            key = (layer.kind, img.cacheKey(), layer.brightness, layer.contrast, layer.saturation, layer.grayscale, effect)
             if not any(key[2:]):
                 self.cache.pop(layer.uid, None)
                 return img
@@ -342,6 +365,8 @@ class Renderer:
                 rgb = ImageEnhance.Color(rgb).enhance(1 + layer.saturation / 100)
             if layer.grayscale:
                 rgb = ImageOps.grayscale(rgb).convert("RGB")
+            if effect:
+                rgb = apply_effect(rgb, *effect)
             rgb.putalpha(rgba.getchannel("A"))
             img = from_pil(rgb)
         elif layer.kind == "text":
@@ -527,7 +552,7 @@ INT_RULES = {
     "width": (1, 8192), "height": (1, 8192), "stroke_width": (0, 80), "radius": (0, 1000),
     "font_size": (4, 512), "shadow_opacity": (0, 100), "shadow_blur": (0, 80),
     "shadow_x": (-256, 256), "shadow_y": (-256, 256), "brightness": (-100, 100),
-    "contrast": (-100, 100), "saturation": (-100, 100),
+    "contrast": (-100, 100), "saturation": (-100, 100), "effect_strength": (0, 100),
 }
 
 
@@ -553,6 +578,8 @@ def read_layer(data: dict, archive: zipfile.ZipFile, renderer: Renderer) -> Laye
             valid = v in ("Auto", "Left", "Center", "Right")
         elif k == "shadow_style":
             valid = v in SHADOW_STYLES
+        elif k == "effect":
+            valid = v in EFFECTS
         elif k == "uid":
             valid = isinstance(v, str) and len(v) == 32 and all(c in "0123456789abcdef" for c in v)
         else:
@@ -624,26 +651,3 @@ def load_project(path: str | Path, renderer: Renderer) -> Scene:
             active = layers[-1].uid if layers else ""
         return Scene(w, h, layers, active)
 
-
-def export_image(path: str | Path, scene: Scene, renderer: Renderer, fmt: str, quality: int = 94) -> None:
-    img = renderer.composite(scene)
-    if fmt in ("jpeg", "bmp"):
-        flat = QImage(scene.width, scene.height, QImage.Format.Format_RGB32)
-        if flat.isNull():
-            raise ValueError("Not enough memory to flatten the image.")
-        flat.fill(QColor("white"))
-        p = QPainter(flat)
-        p.drawImage(0, 0, img)
-        p.end()
-        img = flat
-    file = QSaveFile(str(path))
-    if not file.open(QIODevice.OpenModeFlag.WriteOnly):
-        raise OSError(file.errorString())
-    writer = QImageWriter(file, fmt.encode("ascii"))
-    if fmt in ("jpeg", "webp"):
-        writer.setQuality(quality)
-    if not writer.write(img):
-        file.cancelWriting()
-        raise OSError(writer.errorString())
-    if not file.commit():
-        raise OSError(file.errorString())
